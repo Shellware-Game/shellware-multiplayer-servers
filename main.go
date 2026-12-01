@@ -19,6 +19,8 @@ const (
 	MT_SET_CLIENT_CLIENTID           proto.MsgType = 2001
 	MT_SYNC_POSITION_YAW_FROM_CLIENT proto.MsgType = 47
 	MT_SYNC_POSITION_YAW_ON_CLIENTS  proto.MsgType = 1518
+	MT_CHAT_FROM_CLIENT              proto.MsgType = 2002
+	MT_CHAT_ON_CLIENTS               proto.MsgType = 2003
 )
 
 var upgrader = websocket.Upgrader{
@@ -36,18 +38,29 @@ type Client struct {
 }
 
 type Server struct {
-	clients   map[common.ClientID]*Client
-	clientsMu sync.RWMutex
-	nextID    int
-	authority common.ClientID
-	mux       *http.ServeMux
+	clients     map[common.ClientID]*Client
+	clientsMu   sync.RWMutex
+	nextID      int
+	authority   common.ClientID
+	mux         *http.ServeMux
+	clientPool  sync.Pool
 }
 
 func NewServer() *Server {
-	return &Server{
+	s := &Server{
 		clients: make(map[common.ClientID]*Client),
 		mux:     http.NewServeMux(),
 	}
+	s.clientPool.New = func() interface{} {
+		return make([]clientEntry, 0, 32)
+	}
+	return s
+}
+
+type clientEntry struct {
+	id       common.ClientID
+	position [3]float32
+	yaw      float32
 }
 
 func (s *Server) Run(addr string) error {
@@ -126,6 +139,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			client.yaw = yaw
 
 			s.broadcastPosition(client.id)
+		case MT_CHAT_FROM_CLIENT:
+			if len(body) < 2 {
+				continue
+			}
+			msgLen := binary.LittleEndian.Uint16(body[:2])
+			if len(body) < 2+int(msgLen) {
+				continue
+			}
+			msg := string(body[2 : 2+msgLen])
+			s.broadcastChat(client.id, msg)
 		}
 	}
 
@@ -150,15 +173,12 @@ func (s *Server) sendWelcome(c *Client, isAuthority bool) {
 }
 
 func (s *Server) broadcastPosition(senderID common.ClientID) {
+	entries := s.clientPool.Get().([]clientEntry)
+	entries = entries[:0]
+
 	s.clientsMu.RLock()
-	type clientEntry struct {
-		id       common.ClientID
-		position [3]float32
-		yaw      float32
-	}
-	clients := make([]clientEntry, 0, len(s.clients))
 	for id, c := range s.clients {
-		clients = append(clients, clientEntry{
+		entries = append(entries, clientEntry{
 			id:       id,
 			position: c.position,
 			yaw:      c.yaw,
@@ -168,8 +188,8 @@ func (s *Server) broadcastPosition(senderID common.ClientID) {
 
 	pkt := netutil.NewPacket()
 	pkt.AppendUint16(uint16(MT_SYNC_POSITION_YAW_ON_CLIENTS))
-	pkt.AppendUint32(uint32(len(clients)))
-	for _, other := range clients {
+	pkt.AppendUint32(uint32(len(entries)))
+	for _, other := range entries {
 		pkt.AppendClientID(other.id)
 		pkt.AppendFloat32(other.position[0])
 		pkt.AppendFloat32(other.position[1])
@@ -184,6 +204,28 @@ func (s *Server) broadcastPosition(senderID common.ClientID) {
 		c.sendBytes(data)
 	}
 	s.clientsMu.RUnlock()
+
+	s.clientPool.Put(entries)
+}
+
+func (s *Server) broadcastChat(senderID common.ClientID, msg string) {
+	s.clientsMu.RLock()
+	clients := make([]*Client, 0, len(s.clients))
+	for _, c := range s.clients {
+		clients = append(clients, c)
+	}
+	s.clientsMu.RUnlock()
+
+	pkt := netutil.NewPacket()
+	pkt.AppendUint16(uint16(MT_CHAT_ON_CLIENTS))
+	pkt.AppendClientID(senderID)
+	pkt.AppendVarStr(msg)
+	data := packetWireBytes(pkt)
+	pkt.Release()
+
+	for _, c := range clients {
+		c.sendBytes(data)
+	}
 }
 
 func (s *Server) clientCount() int {
