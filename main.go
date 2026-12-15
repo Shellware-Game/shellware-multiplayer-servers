@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/gorilla/websocket" //websockets :drool-emoji:
@@ -34,21 +35,30 @@ type Client struct {
 	position  [3]float32
 	yaw       float32
 	server    *Server
+	room      string
 	sendMu    sync.Mutex
 }
 
+type Room struct {
+	clients   map[common.ClientID]*Client
+	authority common.ClientID
+	maxSize   int
+}
+
 type Server struct {
-	clients     map[common.ClientID]*Client
-	clientsMu   sync.RWMutex
-	nextID      int
-	authority   common.ClientID
-	mux         *http.ServeMux
-	clientPool  sync.Pool
+	clients    map[common.ClientID]*Client
+	rooms      map[string]*Room
+	clientsMu  sync.RWMutex
+	nextID     int
+	authority  common.ClientID
+	mux        *http.ServeMux
+	clientPool sync.Pool
 }
 
 func NewServer() *Server {
 	s := &Server{
 		clients: make(map[common.ClientID]*Client),
+		rooms:   make(map[string]*Room),
 		mux:     http.NewServeMux(),
 	}
 	s.clientPool.New = func() interface{} {
@@ -86,21 +96,50 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	id := common.ClientID(common.GenClientID())
 	s.nextID++
-
-	isAuthority := s.authority.IsNil()
-	if isAuthority {
-		s.authority = id
+	roomName := r.URL.Query().Get("room")
+	if roomName == "" {
+		roomName = "public"
 	}
+	maxSize := 25
+	if value := r.URL.Query().Get("max"); value != "" {
+		var parsed int
+		if _, err := fmt.Sscanf(value, "%d", &parsed); err == nil && parsed > 0 {
+			if parsed > 25 {
+				parsed = 25
+			}
+			maxSize = parsed
+		}
+	}
+
+	s.clientsMu.Lock()
+	room := s.rooms[roomName]
+	if room == nil {
+		room = &Room{clients: make(map[common.ClientID]*Client), maxSize: maxSize}
+		s.rooms[roomName] = room
+	}
+	if len(room.clients) >= room.maxSize {
+		s.clientsMu.Unlock()
+		conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "server full"), time.Now().Add(time.Second))
+		conn.Close()
+		return
+	}
+	isAuthority := room.authority.IsNil()
+	if isAuthority {
+		room.authority = id
+	}
+	s.clientsMu.Unlock()
 
 	client := &Client{
 		id:        id,
 		conn:      conn,
 		connected: true,
 		server:    s,
+		room:      roomName,
 	}
 
 	s.clientsMu.Lock()
 	s.clients[id] = client
+	room.clients[id] = client
 	s.clientsMu.Unlock()
 
 	log.Printf("Client %s connected (authority=%v) (%d total)", id, isAuthority, s.clientCount())
@@ -157,6 +196,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	s.clientsMu.Lock()
 	delete(s.clients, id)
+	if room := s.rooms[roomName]; room != nil {
+		delete(room.clients, id)
+		if room.authority == id {
+			room.authority = ""
+			for otherID := range room.clients {
+				room.authority = otherID
+				break
+			}
+		}
+	}
 	s.clientsMu.Unlock()
 
 	log.Printf("Client %s disconnected (%d total)", id, s.clientCount())
@@ -175,9 +224,16 @@ func (s *Server) sendWelcome(c *Client, isAuthority bool) {
 func (s *Server) broadcastPosition(senderID common.ClientID) {
 	entries := s.clientPool.Get().([]clientEntry)
 	entries = entries[:0]
-
+	sender := s.clientByID(senderID)
+	if sender == nil {
+		return
+	}
+	room := s.roomByName(sender.room)
+	if room == nil {
+		return
+	}
 	s.clientsMu.RLock()
-	for id, c := range s.clients {
+	for id, c := range room.clients {
 		entries = append(entries, clientEntry{
 			id:       id,
 			position: c.position,
@@ -200,7 +256,7 @@ func (s *Server) broadcastPosition(senderID common.ClientID) {
 	pkt.Release()
 
 	s.clientsMu.RLock()
-	for _, c := range s.clients {
+	for _, c := range room.clients {
 		c.sendBytes(data)
 	}
 	s.clientsMu.RUnlock()
@@ -209,9 +265,17 @@ func (s *Server) broadcastPosition(senderID common.ClientID) {
 }
 
 func (s *Server) broadcastChat(senderID common.ClientID, msg string) {
+	sender := s.clientByID(senderID)
+	if sender == nil {
+		return
+	}
+	room := s.roomByName(sender.room)
+	if room == nil {
+		return
+	}
 	s.clientsMu.RLock()
-	clients := make([]*Client, 0, len(s.clients))
-	for _, c := range s.clients {
+	clients := make([]*Client, 0, len(room.clients))
+	for _, c := range room.clients {
 		clients = append(clients, c)
 	}
 	s.clientsMu.RUnlock()
@@ -232,6 +296,18 @@ func (s *Server) clientCount() int {
 	s.clientsMu.RLock()
 	defer s.clientsMu.RUnlock()
 	return len(s.clients)
+}
+
+func (s *Server) clientByID(id common.ClientID) *Client {
+	s.clientsMu.RLock()
+	defer s.clientsMu.RUnlock()
+	return s.clients[id]
+}
+
+func (s *Server) roomByName(name string) *Room {
+	s.clientsMu.RLock()
+	defer s.clientsMu.RUnlock()
+	return s.rooms[name]
 }
 
 func (c *Client) sendBytes(data []byte) error {
