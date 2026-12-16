@@ -4,8 +4,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -22,6 +26,7 @@ const (
 	MT_SYNC_POSITION_YAW_ON_CLIENTS  proto.MsgType = 1518
 	MT_CHAT_FROM_CLIENT              proto.MsgType = 2002
 	MT_CHAT_ON_CLIENTS               proto.MsgType = 2003
+	MT_PLAYER_INFO_ON_CLIENTS        proto.MsgType = 2004
 )
 
 var upgrader = websocket.Upgrader{
@@ -29,14 +34,21 @@ var upgrader = websocket.Upgrader{
 }
 
 type Client struct {
-	id        common.ClientID
-	conn      *websocket.Conn
-	connected bool
-	position  [3]float32
-	yaw       float32
-	server    *Server
-	room      string
-	sendMu    sync.Mutex
+	id         common.ClientID
+	conn       *websocket.Conn
+	connected  bool
+	position   [3]float32
+	yaw        float32
+	server     *Server
+	room       string
+	username   string
+	authCode   string
+	shirtURL   string
+	pantsURL   string
+	color      string
+	shirtScale float32
+	pantsScale float32
+	sendMu     sync.Mutex
 }
 
 type Room struct {
@@ -46,20 +58,24 @@ type Room struct {
 }
 
 type Server struct {
-	clients    map[common.ClientID]*Client
-	rooms      map[string]*Room
-	clientsMu  sync.RWMutex
-	nextID     int
-	authority  common.ClientID
-	mux        *http.ServeMux
-	clientPool sync.Pool
+	clients     map[common.ClientID]*Client
+	rooms       map[string]*Room
+	clientsMu   sync.RWMutex
+	authority   common.ClientID
+	mux         *http.ServeMux
+	clientPool  sync.Pool
+	authSecret  []byte
+	ticketMu    sync.Mutex
+	usedTickets map[string]int64
 }
 
 func NewServer() *Server {
 	s := &Server{
-		clients: make(map[common.ClientID]*Client),
-		rooms:   make(map[string]*Room),
-		mux:     http.NewServeMux(),
+		clients:     make(map[common.ClientID]*Client),
+		rooms:       make(map[string]*Room),
+		mux:         http.NewServeMux(),
+		authSecret:  []byte(os.Getenv("SHELLWARE_MULTIPLAYER_AUTH_SECRET")),
+		usedTickets: make(map[string]int64),
 	}
 	s.clientPool.New = func() interface{} {
 		return make([]clientEntry, 0, 32)
@@ -71,6 +87,20 @@ type clientEntry struct {
 	id       common.ClientID
 	position [3]float32
 	yaw      float32
+}
+
+type appearanceEntry struct {
+	connection *Client
+	id         common.ClientID
+	position   [3]float32
+	yaw        float32
+	username   string
+	authCode   string
+	shirtURL   string
+	pantsURL   string
+	color      string
+	shirtScale float32
+	pantsScale float32
 }
 
 func (s *Server) Run(addr string) error {
@@ -88,14 +118,32 @@ func (s *Server) Run(addr string) error {
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := upgrader.Upgrade(w, r, nil)
+	ticket := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	claims, err := verifyPlayerTicket(ticket, s.authSecret, time.Now())
 	if err != nil {
-		log.Printf("websocket upgrade error: %v", err)
+		http.Error(w, "valid multiplayer ticket required", http.StatusUnauthorized)
 		return
 	}
-
-	id := common.ClientID(common.GenClientID())
-	s.nextID++
+	if suppliedUsername := r.URL.Query().Get("username"); suppliedUsername != "" && suppliedUsername != claims.Username {
+		http.Error(w, "ticket username mismatch", http.StatusUnauthorized)
+		return
+	}
+	if suppliedCode := r.URL.Query().Get("authCode"); suppliedCode != "" && suppliedCode != claims.Code {
+		http.Error(w, "ticket auth code mismatch", http.StatusUnauthorized)
+		return
+	}
+	shirtURL := r.URL.Query().Get("shirt")
+	pantsURL := r.URL.Query().Get("pants")
+	if !validClothingURL(shirtURL) || !validClothingURL(pantsURL) {
+		http.Error(w, "invalid clothing image URL", http.StatusBadRequest)
+		return
+	}
+	color := r.URL.Query().Get("color")
+	if !colorPattern.MatchString(color) {
+		color = "#66c943"
+	}
+	shirtScale := parseTextureScale(r.URL.Query().Get("shirtScale"))
+	pantsScale := parseTextureScale(r.URL.Query().Get("pantsScale"))
 	roomName := r.URL.Query().Get("room")
 	if roomName == "" {
 		roomName = "public"
@@ -110,6 +158,18 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			maxSize = parsed
 		}
 	}
+	if !s.consumeTicket(claims) {
+		http.Error(w, "multiplayer ticket already used", http.StatusUnauthorized)
+		return
+	}
+
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("websocket upgrade error: %v", err)
+		return
+	}
+
+	id := common.ClientID(common.GenClientID())
 
 	s.clientsMu.Lock()
 	room := s.rooms[roomName]
@@ -130,11 +190,18 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.clientsMu.Unlock()
 
 	client := &Client{
-		id:        id,
-		conn:      conn,
-		connected: true,
-		server:    s,
-		room:      roomName,
+		id:         id,
+		conn:       conn,
+		connected:  true,
+		server:     s,
+		room:       roomName,
+		username:   claims.Username,
+		authCode:   claims.Code,
+		shirtURL:   shirtURL,
+		pantsURL:   pantsURL,
+		color:      strings.ToUpper(color),
+		shirtScale: shirtScale,
+		pantsScale: pantsScale,
 	}
 
 	s.clientsMu.Lock()
@@ -145,6 +212,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	log.Printf("Client %s connected (authority=%v) (%d total)", id, isAuthority, s.clientCount())
 
 	s.sendWelcome(client, isAuthority)
+	s.broadcastAppearance(roomName)
 
 	for client.connected {
 		_, message, err := conn.ReadMessage()
@@ -174,8 +242,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			z := readFloat32(body[common.ENTITYID_LENGTH+8:])
 			yaw := readFloat32(body[common.ENTITYID_LENGTH+12:])
 
+			s.clientsMu.Lock()
 			client.position = [3]float32{x, y, z}
 			client.yaw = yaw
+			s.clientsMu.Unlock()
 
 			s.broadcastPosition(client.id)
 		case MT_CHAT_FROM_CLIENT:
@@ -207,8 +277,51 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.clientsMu.Unlock()
+	s.broadcastAppearance(roomName)
 
 	log.Printf("Client %s disconnected (%d total)", id, s.clientCount())
+}
+
+func (s *Server) consumeTicket(claims playerTicketClaims) bool {
+	s.ticketMu.Lock()
+	defer s.ticketMu.Unlock()
+	now := time.Now().Unix()
+	for id, expires := range s.usedTickets {
+		if expires <= now {
+			delete(s.usedTickets, id)
+		}
+	}
+	if _, used := s.usedTickets[claims.ID]; used {
+		return false
+	}
+	s.usedTickets[claims.ID] = claims.Expires
+	return true
+}
+
+func parseTextureScale(value string) float32 {
+	scale, err := strconv.ParseFloat(value, 32)
+	if err != nil || math.IsNaN(scale) || math.IsInf(scale, 0) || scale < 0.5 || scale > 2 {
+		return 1
+	}
+	return float32(scale)
+}
+
+func validClothingURL(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if len(raw) > 2048 {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return false
+	}
+	if strings.EqualFold(parsed.Scheme, "https") {
+		return true
+	}
+	localHost := strings.EqualFold(parsed.Hostname(), "localhost") || parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "::1"
+	return strings.EqualFold(parsed.Scheme, "http") && localHost
 }
 
 func (s *Server) sendWelcome(c *Client, isAuthority bool) {
@@ -262,6 +375,58 @@ func (s *Server) broadcastPosition(senderID common.ClientID) {
 	s.clientsMu.RUnlock()
 
 	s.clientPool.Put(entries)
+}
+
+func (s *Server) broadcastAppearance(roomName string) {
+	s.clientsMu.RLock()
+	room := s.rooms[roomName]
+	if room == nil {
+		s.clientsMu.RUnlock()
+		return
+	}
+	clients := make([]appearanceEntry, 0, len(room.clients))
+	for _, client := range room.clients {
+		clients = append(clients, appearanceEntry{
+			connection: client,
+			id:         client.id,
+			position:   client.position,
+			yaw:        client.yaw,
+			username:   client.username,
+			authCode:   client.authCode,
+			shirtURL:   client.shirtURL,
+			pantsURL:   client.pantsURL,
+			color:      client.color,
+			shirtScale: client.shirtScale,
+			pantsScale: client.pantsScale,
+		})
+	}
+	s.clientsMu.RUnlock()
+	if len(clients) == 0 {
+		return
+	}
+
+	pkt := netutil.NewPacket()
+	pkt.AppendUint16(uint16(MT_PLAYER_INFO_ON_CLIENTS))
+	pkt.AppendUint32(uint32(len(clients)))
+	for _, client := range clients {
+		pkt.AppendClientID(client.id)
+		pkt.AppendFloat32(client.position[0])
+		pkt.AppendFloat32(client.position[1])
+		pkt.AppendFloat32(client.position[2])
+		pkt.AppendFloat32(client.yaw)
+		pkt.AppendVarStr(client.username)
+		pkt.AppendVarStr(client.authCode)
+		pkt.AppendVarStr(client.shirtURL)
+		pkt.AppendVarStr(client.pantsURL)
+		pkt.AppendVarStr(client.color)
+		pkt.AppendFloat32(client.shirtScale)
+		pkt.AppendFloat32(client.pantsScale)
+	}
+	data := packetWireBytes(pkt)
+	pkt.Release()
+	for _, client := range clients {
+		client.connection.sendBytes(data)
+	}
 }
 
 func (s *Server) broadcastChat(senderID common.ClientID, msg string) {
